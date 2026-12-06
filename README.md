@@ -2,10 +2,7 @@
 
 面向个人长期定投的**本地优先**资产配置与月度再平衡桌面工具。告别繁琐的逐笔流水记账，每月只需几分钟即可看清资产结构、偏离度与下一步投入建议。
 
-<!-- 截图完成后，把图片放到 docs/ 目录并取消下面两行注释即可在 GitHub 展示：
 ![DCA Compass 主界面](docs/screenshot-main.png)
-![收益与快照曲线](docs/screenshot-performance.png)
--->
 
 ## 核心特性
 
