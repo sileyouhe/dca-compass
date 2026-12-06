@@ -21,13 +21,6 @@
 
 ![DCA Compass 分类详情：市场温度盘与持仓明细](docs/screenshot-detail.png)
 
-<details>
-<summary>完整页面长图</summary>
-
-![DCA Compass 完整页面](docs/screenshot-main.png)
-
-</details>
-
 ## 数据与隐私
 
 - 全部持仓、配置与快照数据仅保存在本地单个 JSON 文件中（`dca-compass-data.json`），**不上传任何第三方服务器**。
