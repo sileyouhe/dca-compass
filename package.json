@@ -1,0 +1,58 @@
+{
+  "name": "lazy-investment",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Lazy Investment - 极简投资资产月度同步工具",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "electron:dev": "node scripts/dev-electron.mjs",
+    "build": "vite build && node scripts/build-electron.mjs",
+    "dist:win": "npm run build && electron-builder --win",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.454.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.3",
+    "autoprefixer": "^10.4.20",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.0",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.15",
+    "typescript": "~5.6.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.4"
+  },
+  "build": {
+    "appId": "com.lazyinvestment.app",
+    "productName": "Lazy Investment",
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
