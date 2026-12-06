@@ -1,5 +1,10 @@
 import type { PortfolioData } from './types';
-import type { ExchangeQuoteResult, FundQuoteResult } from '../../electron/quotes';
+import type {
+  ExchangeQuoteResult,
+  FundQuoteResult,
+  HistoryMetricsResult,
+  QuoteProgressEvent,
+} from '../../electron/quotes';
 
 /**
  * 统一前端访问层：
@@ -17,6 +22,9 @@ export interface ElectronAPI {
   openEAccountFile(): Promise<{ fileName: string; data: Uint8Array } | null>;
   fetchFunds(codes: string[]): Promise<FundQuoteResult[]>;
   fetchExchange(codes: string[]): Promise<ExchangeQuoteResult[]>;
+  fetchFundHistory?: (codes: string[]) => Promise<HistoryMetricsResult[]>;
+  fetchExchangeHistory?: (codes: string[]) => Promise<HistoryMetricsResult[]>;
+  onQuoteProgress?: (cb: (ev: QuoteProgressEvent) => void) => () => void;
 }
 
 declare global {
@@ -25,7 +33,8 @@ declare global {
   }
 }
 
-const LS_KEY = 'lazy-investment:data';
+const LS_KEY = 'dca-compass:data';
+const LEGACY_LS_KEY = 'lazy-investment:data';
 
 export function isElectron(): boolean {
   return typeof window !== 'undefined' && !!window.electronAPI;
@@ -38,7 +47,7 @@ export async function loadData(): Promise<PortfolioData | null> {
     const json = await window.electronAPI.loadData();
     return json ? (JSON.parse(json) as PortfolioData) : null;
   }
-  const json = localStorage.getItem(LS_KEY);
+  const json = localStorage.getItem(LS_KEY) ?? localStorage.getItem(LEGACY_LS_KEY);
   return json ? (JSON.parse(json) as PortfolioData) : null;
 }
 
@@ -64,7 +73,7 @@ export async function chooseDataDir(): Promise<string | null> {
 /* ----------------------------- 导入 / 导出 ----------------------------- */
 
 export async function exportJsonBackup(data: PortfolioData): Promise<boolean> {
-  const name = `lazy-investment-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const name = `dca-compass-backup-${new Date().toISOString().slice(0, 10)}.json`;
   const json = JSON.stringify(data, null, 2);
   if (window.electronAPI) {
     return window.electronAPI.exportJson(json, name);
@@ -133,6 +142,15 @@ export async function openEAccountFile(): Promise<{
 
 /* -------------------------------- 行情 --------------------------------- */
 
+export function subscribeQuoteProgress(
+  cb: (ev: QuoteProgressEvent) => void,
+): () => void {
+  if (typeof window !== 'undefined' && typeof window.electronAPI?.onQuoteProgress === 'function') {
+    return window.electronAPI.onQuoteProgress(cb);
+  }
+  return () => {};
+}
+
 export async function fetchFunds(codes: string[]): Promise<FundQuoteResult[]> {
   if (codes.length === 0) return [];
   if (window.electronAPI) return window.electronAPI.fetchFunds(codes);
@@ -149,4 +167,32 @@ export async function fetchExchange(
   const res = await fetch(`/api/quotes/exchange?codes=${encodeURIComponent(codes.join(','))}`);
   if (!res.ok) throw new Error(`行情接口异常 HTTP ${res.status}`);
   return res.json() as Promise<ExchangeQuoteResult[]>;
+}
+
+export async function fetchFundHistory(
+  codes: string[],
+): Promise<HistoryMetricsResult[]> {
+  if (codes.length === 0) return [];
+  if (typeof window.electronAPI?.fetchFundHistory === 'function') {
+    return window.electronAPI.fetchFundHistory(codes);
+  }
+  const res = await fetch(
+    `/api/quotes/history/funds?codes=${encodeURIComponent(codes.join(','))}`,
+  );
+  if (!res.ok) throw new Error(`历史净值接口异常 HTTP ${res.status}`);
+  return res.json() as Promise<HistoryMetricsResult[]>;
+}
+
+export async function fetchExchangeHistory(
+  codes: string[],
+): Promise<HistoryMetricsResult[]> {
+  if (codes.length === 0) return [];
+  if (typeof window.electronAPI?.fetchExchangeHistory === 'function') {
+    return window.electronAPI.fetchExchangeHistory(codes);
+  }
+  const res = await fetch(
+    `/api/quotes/history/exchange?codes=${encodeURIComponent(codes.join(','))}`,
+  );
+  if (!res.ok) throw new Error(`历史行情接口异常 HTTP ${res.status}`);
+  return res.json() as Promise<HistoryMetricsResult[]>;
 }

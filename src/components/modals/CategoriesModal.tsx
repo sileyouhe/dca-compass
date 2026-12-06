@@ -50,7 +50,7 @@ export default function CategoriesModal({
     const hasHoldings = data.holdings.some((h) => h.subCategoryId === id);
     if (
       hasHoldings &&
-      !window.confirm('该分类下仍有标的，删除后标的一并移除，确认？')
+      !window.confirm('该分类下仍有资产项，删除后资产项一并移除，确认？')
     )
       return;
     update({
@@ -166,15 +166,38 @@ export default function CategoriesModal({
                   value={b.name}
                   onChange={(e) => renameBucket(b.id, e.target.value)}
                 />
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-500">
-                  <input
-                    type="checkbox"
-                    className="accent-sky-600"
-                    checked={b.includeInRebalance}
-                    onChange={() => toggleBucket(b.id)}
-                  />
-                  参与再平衡
-                </label>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={b.includeInRebalance}
+                  onClick={() => toggleBucket(b.id)}
+                  className="group/sw inline-flex items-center gap-2 rounded-md px-1.5 py-0.5 transition hover:bg-slate-100"
+                >
+                  <span
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                      b.includeInRebalance
+                        ? 'bg-slate-800 group-hover/sw:bg-slate-900'
+                        : 'bg-slate-300/90 group-hover/sw:bg-slate-400/90'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                        b.includeInRebalance
+                          ? 'translate-x-3.5'
+                          : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                  <span
+                    className={`text-xs transition-colors ${
+                      b.includeInRebalance
+                        ? 'font-medium text-slate-700'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    参与再平衡
+                  </span>
+                </button>
                 <button
                   className="ml-auto rounded-lg p-1.5 text-slate-300 enabled:hover:bg-rose-50 enabled:hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
                   disabled={!canDelete}

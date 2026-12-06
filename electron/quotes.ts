@@ -8,6 +8,13 @@
  *    GET https://qt.gtimg.cn/q=sh510300,sz159915
  */
 
+import type { HoldingMarketMetrics } from '../src/core/types';
+import {
+  computeMetricsFromSeries,
+  parseEastmoneyNetWorthTrend,
+  parseTencentQfqKline,
+} from '../src/core/marketMetrics';
+
 export interface FundQuoteResult {
   code: string;
   ok: boolean;
@@ -33,11 +40,31 @@ export interface ExchangeQuoteResult {
   error?: string;
 }
 
+export interface QuoteProgressEvent {
+  kind: 'fund' | 'exchange' | 'fund_history' | 'exchange_history';
+  code?: string;
+  ok?: boolean;
+  completed: number;
+  total: number;
+  error?: string;
+}
+
+export interface HistoryMetricsResult {
+  code: string;
+  ok: boolean;
+  metrics?: HoldingMarketMetrics;
+  skipped?: boolean;
+  error?: string;
+}
+
 const FUND_API = 'https://api.fund.eastmoney.com/f10/lsjz';
+const FUND_TREND_API = 'https://fund.eastmoney.com/pingzhongdata';
 const FUND_SEARCH_API =
   'https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx';
 const EXCHANGE_API = 'https://qt.gtimg.cn/q=';
+const EXCHANGE_KLINE_API = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get';
 const FUND_TIMEOUT_MS = 8000;
+const HISTORY_TIMEOUT_MS = 10000;
 const FUND_CONCURRENCY = 6;
 const EXCHANGE_TIMEOUT_MS = 15000;
 
@@ -177,11 +204,26 @@ async function fetchFundName(code: string): Promise<string | undefined> {
 /** 批量拉取场外公募基金净值，单只失败不影响整体 */
 export async function fetchFundQuotes(
   codes: string[],
+  onProgress?: (ev: QuoteProgressEvent) => void,
 ): Promise<FundQuoteResult[]> {
   const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return [];
+  let completed = 0;
   const [results, name] = await Promise.all([
-    mapPool(unique, FUND_CONCURRENCY, fetchOneFund),
-    // 仅单只查询（新增标的点「查行情」场景）时并行补全名称，不拖慢批量刷新
+    mapPool(unique, FUND_CONCURRENCY, async (code) => {
+      const r = await fetchOneFund(code);
+      completed++;
+      onProgress?.({
+        kind: 'fund',
+        code,
+        ok: r.ok,
+        completed,
+        total: unique.length,
+        error: r.error,
+      });
+      return r;
+    }),
+    // 仅单只查询（新增资产项点「查行情」场景）时并行补全名称，不拖慢批量刷新
     unique.length === 1 ? fetchFundName(unique[0]) : Promise.resolve(undefined),
   ]);
   if (name && results.length === 1 && !results[0].name) {
@@ -247,40 +289,179 @@ export function parseTencentQuotes(text: string): ExchangeQuoteResult[] {
 /** 批量拉取场内行情（单次请求，腾讯接口本身支持逗号分隔批量） */
 export async function fetchExchangeQuotes(
   codes: string[],
+  onProgress?: (ev: QuoteProgressEvent) => void,
 ): Promise<ExchangeQuoteResult[]> {
   const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
   if (unique.length === 0) return [];
   const prefixedMap = new Map(unique.map((c) => [prefixExchangeCode(c), c]));
   const prefixed = [...prefixedMap.keys()];
+  let results: ExchangeQuoteResult[];
   try {
     const res = await fetch(EXCHANGE_API + prefixed.join(','), {
       headers: DEFAULT_HEADERS,
       signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
     });
     if (!res.ok) {
-      return unique.map((code) => ({
+      results = unique.map((code) => ({
         code,
         ok: false,
         error: `HTTP ${res.status}`,
       }));
+    } else {
+      const buf = await res.arrayBuffer();
+      const text = new TextDecoder('gbk').decode(buf);
+      const parsed = parseTencentQuotes(text);
+      const byPrefixed = new Map(parsed.map((p) => [p.prefixed, p]));
+      results = prefixed.map((p) => {
+        const orig = prefixedMap.get(p) ?? p;
+        const hit = byPrefixed.get(p);
+        if (!hit) return { code: orig, prefixed: p, ok: false, error: '无行情数据' };
+        return { ...hit, code: orig, prefixed: p };
+      });
     }
-    const buf = await res.arrayBuffer();
-    const text = new TextDecoder('gbk').decode(buf);
-    const parsed = parseTencentQuotes(text);
-    const byPrefixed = new Map(parsed.map((p) => [p.prefixed, p]));
-    return prefixed.map((p) => {
-      const orig = prefixedMap.get(p) ?? p;
-      const hit = byPrefixed.get(p);
-      if (!hit) return { code: orig, prefixed: p, ok: false, error: '无行情数据' };
-      return { ...hit, code: orig, prefixed: p };
-    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return unique.map((code) => ({
+    results = unique.map((code) => ({
       code,
       prefixed: prefixExchangeCode(code),
       ok: false,
       error: msg,
     }));
   }
+  onProgress?.({
+    kind: 'exchange',
+    completed: results.length,
+    total: unique.length,
+  });
+  return results;
+}
+
+/* -------------------------- 近 1 年历史温度指标 -------------------------- */
+
+async function fetchOneFundHistoryOnce(
+  code: string,
+): Promise<HistoryMetricsResult> {
+  try {
+    const url = `${FUND_TREND_API}/${encodeURIComponent(code)}.js`;
+    const res = await fetch(url, {
+      headers: {
+        ...DEFAULT_HEADERS,
+        Referer: 'https://fund.eastmoney.com/',
+      },
+      signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return { code, ok: false, error: `HTTP ${res.status}` };
+    }
+    const text = await res.text();
+    const series = parseEastmoneyNetWorthTrend(text);
+    if (!series) {
+      return { code, ok: true, skipped: true };
+    }
+    const metrics = computeMetricsFromSeries(series);
+    if (!metrics) {
+      return { code, ok: true, skipped: true };
+    }
+    return { code, ok: true, metrics };
+  } catch (err) {
+    return {
+      code,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function fetchOneFundHistory(code: string): Promise<HistoryMetricsResult> {
+  const first = await fetchOneFundHistoryOnce(code);
+  if (first.ok) return first;
+  await sleep(300);
+  return fetchOneFundHistoryOnce(code);
+}
+
+/** 批量拉取场外基金近 1 年复权历史序列并计算市场温度计指标 */
+export async function fetchFundHistoryMetrics(
+  codes: string[],
+  onProgress?: (ev: QuoteProgressEvent) => void,
+): Promise<HistoryMetricsResult[]> {
+  const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return [];
+  let completed = 0;
+  return mapPool(unique, FUND_CONCURRENCY, async (code) => {
+    const r = await fetchOneFundHistory(code);
+    completed++;
+    onProgress?.({
+      kind: 'fund_history',
+      code,
+      ok: r.ok,
+      completed,
+      total: unique.length,
+      error: r.error,
+    });
+    return r;
+  });
+}
+
+async function fetchOneExchangeHistoryOnce(
+  code: string,
+): Promise<HistoryMetricsResult> {
+  const prefixed = prefixExchangeCode(code);
+  try {
+    const url = `${EXCHANGE_KLINE_API}?param=${encodeURIComponent(prefixed)},day,,,260,qfq`;
+    const res = await fetch(url, {
+      headers: DEFAULT_HEADERS,
+      signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return { code, ok: false, error: `HTTP ${res.status}` };
+    }
+    const json = await res.json();
+    const series = parseTencentQfqKline(json, prefixed);
+    if (!series) {
+      return { code, ok: false, error: '无历史 K 线数据' };
+    }
+    const metrics = computeMetricsFromSeries(series);
+    if (!metrics) {
+      return { code, ok: false, error: '历史数据不足' };
+    }
+    return { code, ok: true, metrics };
+  } catch (err) {
+    return {
+      code,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function fetchOneExchangeHistory(
+  code: string,
+): Promise<HistoryMetricsResult> {
+  const first = await fetchOneExchangeHistoryOnce(code);
+  if (first.ok) return first;
+  await sleep(300);
+  return fetchOneExchangeHistoryOnce(code);
+}
+
+/** 批量拉取场内 ETF/A 股近 1 年前复权日 K 并计算市场温度计指标 */
+export async function fetchExchangeHistoryMetrics(
+  codes: string[],
+  onProgress?: (ev: QuoteProgressEvent) => void,
+): Promise<HistoryMetricsResult[]> {
+  const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return [];
+  let completed = 0;
+  return mapPool(unique, FUND_CONCURRENCY, async (code) => {
+    const r = await fetchOneExchangeHistory(code);
+    completed++;
+    onProgress?.({
+      kind: 'exchange_history',
+      code,
+      ok: r.ok,
+      completed,
+      total: unique.length,
+      error: r.error,
+    });
+    return r;
+  });
 }

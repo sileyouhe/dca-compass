@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Holding, PortfolioData, Transaction } from './core/types';
+import type { ExchangeQuoteResult, FundQuoteResult } from '../electron/quotes';
 import { createDefaultData, newId, todayStr } from './core/defaults';
 import {
+  planRebalance,
   rebalanceTotalValue,
   subCategoryValueMap,
   totalValue,
+  type SubCategoryPlan,
 } from './core/rebalance';
 import { parseEAccountFile, type EAccountRow } from './core/eAccountParser';
 import { applyEAccountImport } from './core/importService';
@@ -13,11 +16,17 @@ import TopBar from './components/TopBar';
 import OverviewCard from './components/OverviewCard';
 import AllocationTable from './components/AllocationTable';
 import MonthlyPlanCard from './components/MonthlyPlanCard';
+import QuoteSyncBanner, {
+  type QuoteFailureItem,
+  type QuoteSyncProgress,
+} from './components/QuoteSyncBanner';
 import ClassifyModal from './components/modals/ClassifyModal';
 import RecordModal, { type RecordPayload } from './components/modals/RecordModal';
 import CategoriesModal from './components/modals/CategoriesModal';
 import DataModal from './components/modals/DataModal';
 import SnapshotsModal from './components/modals/SnapshotsModal';
+import SaveSnapshotModal from './components/modals/SaveSnapshotModal';
+import GuideModal from './components/modals/GuideModal';
 
 type ModalKind =
   | null
@@ -25,7 +34,9 @@ type ModalKind =
   | 'categories'
   | 'data'
   | 'snapshots'
-  | 'classify';
+  | 'save_snapshot'
+  | 'classify'
+  | 'guide';
 
 interface Toast {
   text: string;
@@ -44,12 +55,18 @@ export default function App() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [toast, setToast] = useState<Toast | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteProgress, setQuoteProgress] = useState<QuoteSyncProgress | null>(
+    null,
+  );
+  const [syncFailures, setSyncFailures] = useState<QuoteFailureItem[]>([]);
+  const [retryingIds, setRetryingIds] = useState<Set<string>>(new Set());
   const [importLoading, setImportLoading] = useState(false);
   const [pendingImport, setPendingImport] = useState<{
     rows: EAccountRow[];
     fileName: string;
   } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [budgetInput, setBudgetInput] = useState('');
   const toastTimer = useRef<ReturnType<typeof setTimeout>>();
 
   const showToast = useCallback((text: string, tone: Toast['tone'] = 'ok') => {
@@ -136,113 +153,394 @@ export default function App() {
 
   /* ------------------------------- 更新行情 ------------------------------ */
 
-  const handleUpdateQuotes = useCallback(async () => {
-    if (!data || quoteLoading) return;
-    setQuoteLoading(true);
-    try {
-      const fundCodes = data.holdings
-        .filter(
-          (h) =>
-            (h.source === 'e_account' || h.source === 'manual_fund') && h.code,
-        )
-        .map((h) => h.code!) as string[];
-      const exCodes = data.holdings
-        .filter((h) => h.source === 'exchange' && h.code)
-        .map((h) => h.code!) as string[];
-      const [funds, exs] = await Promise.all([
-        store.fetchFunds(fundCodes).catch(() => []),
-        store.fetchExchange(exCodes).catch(() => []),
-      ]);
-      const fundMap = new Map(funds.map((r) => [r.code, r]));
-      const exMap = new Map(exs.map((r) => [r.code, r]));
-      let ok = 0;
-      let fail = 0;
-      const holdings = data.holdings.map((h) => {
-        if (h.source === 'cash' || !h.code) return h;
-        if (h.source === 'e_account' || h.source === 'manual_fund') {
-          const r = fundMap.get(h.code);
-          if (!r) return h;
-          if (!r.ok || r.nav === undefined) {
-            fail++;
-            // 拉取失败时，若本地净值为 0，回退到上次导入的官方净值
-            let fallbackPrice = h.latestPrice;
-            let fallbackDate = h.priceDate;
-            if (h.latestPrice <= 0) {
-              fallbackPrice =
-                h.eAccountNav ??
-                (h.eAccountValue && h.shares > 0
-                  ? h.eAccountValue / h.shares
-                  : 0);
-              fallbackDate = h.eAccountNavDate ?? h.priceDate;
+  const syncQuotesForHoldings = useCallback(
+    async (
+      current: PortfolioData,
+      targetIds: Set<string> | null,
+      onProgressUpdate: (p: QuoteSyncProgress) => void,
+    ): Promise<{
+      next: PortfolioData;
+      okCount: number;
+      failures: QuoteFailureItem[];
+    }> => {
+      const targets = current.holdings.filter(
+        (h) =>
+          h.source !== 'cash' &&
+          Boolean(h.code) &&
+          (!targetIds || targetIds.has(h.id)),
+      );
+      const fundCodes = [
+        ...new Set(
+          targets
+            .filter(
+              (h) => h.source === 'e_account' || h.source === 'manual_fund',
+            )
+            .map((h) => h.code!),
+        ),
+      ];
+      const exCodes = [
+        ...new Set(
+          targets.filter((h) => h.source === 'exchange').map((h) => h.code!),
+        ),
+      ];
+      const totalCodes = fundCodes.length + exCodes.length;
+      if (totalCodes === 0) {
+        return { next: current, okCount: 0, failures: [] };
+      }
+
+      const nameByCode = new Map<string, string>();
+      for (const h of targets) {
+        if (h.code && !nameByCode.has(h.code)) nameByCode.set(h.code, h.name);
+      }
+
+      onProgressUpdate({ completed: 0, total: totalCodes, phase: 'quote' });
+      let fundCompleted = 0;
+      let exCompleted = 0;
+      let fundHistCompleted = 0;
+      let exHistCompleted = 0;
+      let histTotal = 0;
+
+      const unsubscribe = store.subscribeQuoteProgress((ev) => {
+        if (ev.kind === 'fund' || ev.kind === 'exchange') {
+          if (ev.kind === 'fund') fundCompleted = ev.completed;
+          else exCompleted = ev.completed;
+          onProgressUpdate({
+            phase: 'quote',
+            completed: Math.min(totalCodes, fundCompleted + exCompleted),
+            total: totalCodes,
+            currentName: ev.code ? nameByCode.get(ev.code) : undefined,
+          });
+        } else {
+          if (ev.kind === 'fund_history') fundHistCompleted = ev.completed;
+          else exHistCompleted = ev.completed;
+          if (histTotal > 0) {
+            onProgressUpdate({
+              phase: 'history',
+              completed: Math.min(histTotal, fundHistCompleted + exHistCompleted),
+              total: histTotal,
+              currentName: ev.code ? nameByCode.get(ev.code) : undefined,
+            });
+          }
+        }
+      });
+
+      try {
+        const [funds, exs] = await Promise.all([
+          store.fetchFunds(fundCodes).catch((err): FundQuoteResult[] => {
+            const msg = err instanceof Error ? err.message : String(err);
+            return fundCodes.map((code) => ({
+              code,
+              ok: false,
+              error: msg,
+            }));
+          }),
+          store.fetchExchange(exCodes).catch((err): ExchangeQuoteResult[] => {
+            const msg = err instanceof Error ? err.message : String(err);
+            return exCodes.map((code) => ({
+              code,
+              ok: false,
+              error: msg,
+            }));
+          }),
+        ]);
+
+        const fundMap = new Map(funds.map((r) => [r.code, r]));
+        const exMap = new Map(exs.map((r) => [r.code, r]));
+        let okCount = 0;
+        const failures: QuoteFailureItem[] = [];
+
+        let holdings = current.holdings.map((h) => {
+          if (h.source === 'cash' || !h.code) return h;
+          if (targetIds && !targetIds.has(h.id)) return h;
+
+          if (h.source === 'e_account' || h.source === 'manual_fund') {
+            const r = fundMap.get(h.code);
+            if (!r) return h;
+            if (!r.ok || r.nav === undefined) {
+              const errMsg = r.error ?? '净值拉取失败';
+              failures.push({
+                holdingId: h.id,
+                code: h.code,
+                name: r.name ?? h.name,
+                source: h.source,
+                error: errMsg,
+              });
+              // 拉取失败时，若本地净值为 0，回退到上次导入的官方净值
+              let fallbackPrice = h.latestPrice;
+              let fallbackDate = h.priceDate;
+              if (h.latestPrice <= 0) {
+                fallbackPrice =
+                  h.eAccountNav ??
+                  (h.eAccountValue && h.shares > 0
+                    ? h.eAccountValue / h.shares
+                    : 0);
+                fallbackDate = h.eAccountNavDate ?? h.priceDate;
+              }
+              return {
+                ...h,
+                latestPrice: fallbackPrice,
+                priceDate: fallbackDate,
+                quoteStatus: 'fallback' as const,
+                quoteError: errMsg,
+              };
             }
+            okCount++;
             return {
               ...h,
-              latestPrice: fallbackPrice,
-              priceDate: fallbackDate,
-              quoteStatus: 'fallback' as const,
+              name: r.name ?? h.name,
+              latestPrice: r.nav,
+              priceDate: r.navDate ?? h.priceDate,
+              dailyChangePct: r.dailyChangePct,
+              quoteStatus: 'live' as const,
+              quoteError: undefined,
             };
           }
-          ok++;
+
+          const r = exMap.get(h.code);
+          if (!r) return h;
+          if (!r.ok || r.price === undefined) {
+            const errMsg = r.error ?? '行情拉取失败';
+            failures.push({
+              holdingId: h.id,
+              code: h.code,
+              name: r.name ?? h.name,
+              source: h.source,
+              error: errMsg,
+            });
+            return {
+              ...h,
+              quoteStatus: 'fallback' as const,
+              quoteError: errMsg,
+            };
+          }
+          okCount++;
           return {
             ...h,
             name: r.name ?? h.name,
-            latestPrice: r.nav,
-            priceDate: r.navDate ?? h.priceDate,
-            dailyChangePct: r.dailyChangePct,
+            latestPrice: r.price,
+            priceDate: r.date ?? h.priceDate,
+            dailyChangePct: r.changePct,
             quoteStatus: 'live' as const,
+            quoteError: undefined,
           };
+        });
+
+        // 第二阶段：拉取近 1 年历史计算市场温度计（跳过货币基金与当日已缓存最新指标）
+        const needHistTargets = holdings.filter((h) => {
+          if (h.source === 'cash' || !h.code) return false;
+          if (targetIds && !targetIds.has(h.id)) return false;
+          if (h.source === 'e_account' || h.source === 'manual_fund') {
+            if (fundMap.get(h.code)?.isMoneyFund) return false;
+          }
+          if (h.marketMetrics && h.priceDate && h.marketMetrics.asOfDate === h.priceDate) {
+            return false;
+          }
+          return true;
+        });
+
+        const histFundCodes = [
+          ...new Set(
+            needHistTargets
+              .filter(
+                (h) => h.source === 'e_account' || h.source === 'manual_fund',
+              )
+              .map((h) => h.code!),
+          ),
+        ];
+        const histExCodes = [
+          ...new Set(
+            needHistTargets
+              .filter((h) => h.source === 'exchange')
+              .map((h) => h.code!),
+          ),
+        ];
+        histTotal = histFundCodes.length + histExCodes.length;
+
+        if (histTotal > 0) {
+          onProgressUpdate({
+            phase: 'history',
+            completed: 0,
+            total: histTotal,
+          });
+          const [fundHists, exHists] = await Promise.all([
+            store.fetchFundHistory(histFundCodes).catch(() => []),
+            store.fetchExchangeHistory(histExCodes).catch(() => []),
+          ]);
+          const fhMap = new Map(
+            fundHists
+              .filter((r) => r.ok && r.metrics)
+              .map((r) => [r.code, r.metrics!]),
+          );
+          const ehMap = new Map(
+            exHists
+              .filter((r) => r.ok && r.metrics)
+              .map((r) => [r.code, r.metrics!]),
+          );
+          holdings = holdings.map((h) => {
+            if (h.source === 'cash' || !h.code) return h;
+            const m =
+              h.source === 'exchange' ? ehMap.get(h.code) : fhMap.get(h.code);
+            return m ? { ...h, marketMetrics: m } : h;
+          });
         }
-        const r = exMap.get(h.code);
-        if (!r) return h;
-        if (!r.ok || r.price === undefined) {
-          fail++;
-          return { ...h, quoteStatus: 'fallback' as const };
-        }
-        ok++;
+
         return {
-          ...h,
-          name: r.name ?? h.name,
-          latestPrice: r.price,
-          priceDate: r.date ?? h.priceDate,
-          dailyChangePct: r.changePct,
-          quoteStatus: 'live' as const,
+          next: {
+            ...current,
+            holdings,
+            lastQuoteSyncAt: new Date().toISOString(),
+          },
+          okCount,
+          failures,
         };
-      });
-      commit({ ...data, holdings, lastQuoteSyncAt: new Date().toISOString() });
-      showToast(
-        `行情已更新：成功 ${ok} 只` +
-          (fail > 0 ? `，${fail} 只降级沿用旧净值` : ''),
-        fail > 0 ? 'warn' : 'ok',
+      } finally {
+        unsubscribe();
+      }
+    },
+    [],
+  );
+
+  const handleUpdateQuotes = useCallback(async () => {
+    if (!data || quoteLoading || retryingIds.size > 0) return;
+    setQuoteLoading(true);
+    setQuoteProgress(null);
+    try {
+      const { next, okCount, failures } = await syncQuotesForHoldings(
+        data,
+        null,
+        setQuoteProgress,
       );
+      if (okCount === 0 && failures.length === 0) {
+        showToast('当前没有需要更新行情的资产项', 'warn');
+        return;
+      }
+      commit(next);
+      setSyncFailures(failures);
+      if (failures.length === 0) {
+        showToast(`行情已更新：全部 ${okCount} 项成功`);
+      } else {
+        showToast(
+          `行情已更新：成功 ${okCount} 项，${failures.length} 项失败（详见下方清单）`,
+          'warn',
+        );
+      }
     } catch (e) {
-      showToast(`行情更新失败：${e instanceof Error ? e.message : String(e)}`, 'err');
+      showToast(
+        `行情更新失败：${e instanceof Error ? e.message : String(e)}`,
+        'err',
+      );
     } finally {
       setQuoteLoading(false);
+      setQuoteProgress(null);
     }
-  }, [data, quoteLoading, commit, showToast]);
+  }, [data, quoteLoading, retryingIds, syncQuotesForHoldings, commit, showToast]);
+
+  const handleRetryQuotes = useCallback(
+    async (targetIds?: string[]) => {
+      if (!data || quoteLoading || retryingIds.size > 0) return;
+      const ids = targetIds ?? syncFailures.map((f) => f.holdingId);
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      setRetryingIds(idSet);
+      try {
+        const { next, okCount, failures } = await syncQuotesForHoldings(
+          data,
+          idSet,
+          () => {},
+        );
+        commit(next);
+        const failMap = new Map(failures.map((f) => [f.holdingId, f]));
+        setSyncFailures((prev) =>
+          prev
+            .filter((f) => !idSet.has(f.holdingId) || failMap.has(f.holdingId))
+            .map((f) => failMap.get(f.holdingId) ?? f),
+        );
+        if (failures.length === 0) {
+          showToast(`重试成功：${okCount} 项已更新`);
+        } else {
+          showToast(
+            `重试完成：成功 ${okCount} 项，仍有 ${failures.length} 项失败`,
+            'warn',
+          );
+        }
+      } catch (e) {
+        showToast(
+          `重试失败：${e instanceof Error ? e.message : String(e)}`,
+          'err',
+        );
+      } finally {
+        setRetryingIds(new Set());
+      }
+    },
+    [
+      data,
+      quoteLoading,
+      retryingIds,
+      syncFailures,
+      syncQuotesForHoldings,
+      commit,
+      showToast,
+    ],
+  );
 
   /* ------------------------------- 保存快照 ------------------------------ */
 
-  const handleSaveSnapshot = useCallback(() => {
-    if (!data) return;
-    const date = todayStr();
-    const scValues = subCategoryValueMap(data);
-    const bySubCategory: Record<string, number> = {};
-    for (const [k, v] of scValues) bySubCategory[k] = v;
-    const snapshot = {
-      id: newId('snap'),
-      date,
-      totalValue: totalValue(data),
-      rebalanceTotalValue: rebalanceTotalValue(data),
-      bySubCategory,
-    };
-    const snapshots = [
-      ...data.snapshots.filter((s) => s.date !== date),
-      snapshot,
-    ].sort((a, b) => (a.date < b.date ? -1 : 1));
-    commit({ ...data, snapshots });
-    showToast('本月快照已保存');
-  }, [data, commit, showToast]);
+  const handleSaveSnapshot = useCallback(
+    (payload: {
+      date: string;
+      netInflow?: number;
+      initialPrincipal?: number;
+      note?: string;
+    }) => {
+      if (!data) return;
+      const scValues = subCategoryValueMap(data);
+      const bySubCategory: Record<string, number> = {};
+      for (const [k, v] of scValues) bySubCategory[k] = v;
+      const snapshot = {
+        id: newId('snap'),
+        date: payload.date,
+        totalValue: totalValue(data),
+        rebalanceTotalValue: rebalanceTotalValue(data),
+        netInflow: payload.netInflow,
+        initialPrincipal: payload.initialPrincipal,
+        note: payload.note,
+        bySubCategory,
+      };
+      const snapshots = [
+        ...data.snapshots.filter((s) => s.date !== payload.date),
+        snapshot,
+      ].sort((a, b) => a.date.localeCompare(b.date));
+      commit({ ...data, snapshots });
+      setModal(null);
+      showToast('快照已保存');
+    },
+    [data, commit, showToast],
+  );
+
+  const handleUpdateSnapshot = useCallback(
+    (
+      id: string,
+      patch: { netInflow?: number; initialPrincipal?: number; note?: string },
+    ) => {
+      if (!data) return;
+      const snapshots = data.snapshots.map((s) =>
+        s.id === id ? { ...s, ...patch } : s,
+      );
+      commit({ ...data, snapshots });
+      showToast('快照记录已更新');
+    },
+    [data, commit, showToast],
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    (id: string) => {
+      if (!data) return;
+      const snapshots = data.snapshots.filter((s) => s.id !== id);
+      commit({ ...data, snapshots });
+      showToast('快照已删除');
+    },
+    [data, commit, showToast],
+  );
 
   /* ------------------------------- 记一笔 -------------------------------- */
 
@@ -326,6 +624,10 @@ export default function App() {
             payload.costBasis !== undefined ? payload.costBasis : x.costBasis,
           latestPrice:
             payload.price !== undefined ? payload.price : x.latestPrice,
+          tag:
+            payload.tag !== undefined
+              ? payload.tag.trim() || undefined
+              : x.tag,
           updatedAt: now,
         }));
         pushTx({
@@ -436,7 +738,19 @@ export default function App() {
     [handleImportBuffer, showToast],
   );
 
-  if (!loaded || !data) {
+  const money = parseFloat(budgetInput.replace(/[,\s]/g, '')) || 0;
+  const rebalancePlan = useMemo(
+    () => (data ? planRebalance(data, money) : null),
+    [data, money],
+  );
+  const planBySubId = useMemo(() => {
+    if (!rebalancePlan || money <= 0) return undefined;
+    const map = new Map<string, SubCategoryPlan>();
+    for (const p of rebalancePlan.plans) map.set(p.subCategory.id, p);
+    return map;
+  }, [rebalancePlan, money]);
+
+  if (!loaded || !data || !rebalancePlan) {
     return (
       <div className="flex min-h-screen items-center justify-center text-slate-400">
         加载中…
@@ -461,25 +775,42 @@ export default function App() {
       onDrop={onDrop}
     >
       <TopBar
+        lastQuoteSyncAt={data.lastQuoteSyncAt}
         onImport={handleImportClick}
         importLoading={importLoading}
         onQuotes={handleUpdateQuotes}
         quoteLoading={quoteLoading}
+        quoteProgress={quoteProgress}
         onRecord={() => {
           setRecordInit({});
           setModal('record');
         }}
         onCategories={() => setModal('categories')}
         onData={() => setModal('data')}
+        onGuide={() => setModal('guide')}
       />
 
-      <main className="mx-auto max-w-6xl space-y-5 px-5 pb-16 pt-5">
+      <main className="mx-auto max-w-[1120px] space-y-3.5 px-5 pb-12 pt-4">
         <OverviewCard
           data={data}
-          onSaveSnapshot={handleSaveSnapshot}
+          onSaveSnapshot={() => setModal('save_snapshot')}
           onOpenSnapshots={() => setModal('snapshots')}
         />
-        <MonthlyPlanCard data={data} />
+        <MonthlyPlanCard
+          budgetInput={budgetInput}
+          onBudgetChange={setBudgetInput}
+          money={money}
+          plan={rebalancePlan}
+        />
+        <QuoteSyncBanner
+          loading={quoteLoading}
+          progress={quoteProgress}
+          failures={syncFailures}
+          retryingIds={retryingIds}
+          onRetryOne={(id) => void handleRetryQuotes([id])}
+          onRetryAll={() => void handleRetryQuotes()}
+          onDismissFailures={() => setSyncFailures([])}
+        />
         <AllocationTable
           data={data}
           expanded={expanded}
@@ -491,6 +822,8 @@ export default function App() {
               return next;
             })
           }
+          onSetExpanded={setExpanded}
+          planBySubId={planBySubId}
           onRecordHolding={(id) => {
             setRecordInit({ holdingId: id });
             setModal('record');
@@ -561,9 +894,24 @@ export default function App() {
           showToast={showToast}
         />
       )}
-      {modal === 'snapshots' && (
-        <SnapshotsModal data={data} onClose={() => setModal(null)} />
+      {modal === 'save_snapshot' && (
+        <SaveSnapshotModal
+          data={data}
+          suggestedBudget={money > 0 ? money : undefined}
+          onConfirm={handleSaveSnapshot}
+          onClose={() => setModal(null)}
+        />
       )}
+      {modal === 'snapshots' && (
+        <SnapshotsModal
+          data={data}
+          onUpdateSnapshot={handleUpdateSnapshot}
+          onDeleteSnapshot={handleDeleteSnapshot}
+          onOpenSave={() => setModal('save_snapshot')}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal === 'guide' && <GuideModal onClose={() => setModal(null)} />}
       {modal === 'classify' && pendingImport && (
         <ClassifyModal
           data={data}

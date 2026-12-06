@@ -1,8 +1,8 @@
 {
-  "name": "lazy-investment",
+  "name": "dca-compass",
   "private": true,
   "version": "0.1.0",
-  "description": "Lazy Investment - 极简投资资产月度同步工具",
+  "description": "DCA Compass - 极简投资资产月度同步工具",
   "main": "dist-electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -35,8 +35,8 @@
     "vitest": "^2.1.4"
   },
   "build": {
-    "appId": "com.lazyinvestment.app",
-    "productName": "Lazy Investment",
+    "appId": "com.dcacompass.app",
+    "productName": "DCA Compass",
     "files": [
       "dist/**/*",
       "dist-electron/**/*",

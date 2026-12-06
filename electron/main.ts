@@ -1,9 +1,16 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { fetchFundQuotes, fetchExchangeQuotes } from './quotes';
+import {
+  fetchFundQuotes,
+  fetchExchangeQuotes,
+  fetchFundHistoryMetrics,
+  fetchExchangeHistoryMetrics,
+} from './quotes';
 
-const DATA_FILE_NAME = 'lazy-investment-data.json';
+const DATA_FILE_NAME = 'dca-compass-data.json';
+const LEGACY_DATA_FILE_NAME = 'lazy-investment-data.json';
+const LEGACY_USER_DATA_DIRS = ['lazy-investment', 'Lazy Investment'];
 const SETTINGS_FILE_NAME = 'settings.json';
 
 interface Settings {
@@ -19,6 +26,20 @@ async function readSettings(): Promise<Settings> {
     const raw = await fs.readFile(settingsPath(), 'utf-8');
     return JSON.parse(raw) as Settings;
   } catch {
+    // 兼容从旧应用名（Lazy Investment）升级：自动继承旧 settings.json
+    const appData = app.getPath('appData');
+    for (const legacyDir of LEGACY_USER_DATA_DIRS) {
+      const legacyPath = path.join(appData, legacyDir, SETTINGS_FILE_NAME);
+      if (legacyPath === settingsPath()) continue;
+      try {
+        const raw = await fs.readFile(legacyPath, 'utf-8');
+        const parsed = JSON.parse(raw) as Settings;
+        await writeSettings(parsed).catch(() => {});
+        return parsed;
+      } catch {
+        /* 尝试下一个候选目录 */
+      }
+    }
     return {};
   }
 }
@@ -37,6 +58,35 @@ async function dataFilePath(): Promise<string> {
   return path.join(await dataDir(), DATA_FILE_NAME);
 }
 
+async function readDataWithLegacyFallback(): Promise<string | null> {
+  const s = await readSettings();
+  const dir = s.dataDir && s.dataDir.length > 0 ? s.dataDir : app.getPath('userData');
+  const candidates = [
+    path.join(dir, DATA_FILE_NAME),
+    path.join(dir, LEGACY_DATA_FILE_NAME),
+  ];
+  if (!s.dataDir) {
+    const appData = app.getPath('appData');
+    for (const legacyDir of LEGACY_USER_DATA_DIRS) {
+      candidates.push(
+        path.join(appData, legacyDir, DATA_FILE_NAME),
+        path.join(appData, legacyDir, LEGACY_DATA_FILE_NAME),
+      );
+    }
+  }
+  const seen = new Set<string>();
+  for (const file of candidates) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    try {
+      return await fs.readFile(file, 'utf-8');
+    } catch {
+      /* 继续检查下一个兼容路径 */
+    }
+  }
+  return null;
+}
+
 /* --------------------------------- 窗口 --------------------------------- */
 
 function createWindow(): void {
@@ -45,7 +95,7 @@ function createWindow(): void {
     height: 860,
     minWidth: 960,
     minHeight: 640,
-    title: 'Lazy Investment',
+    title: 'DCA Compass',
     backgroundColor: '#f8fafc',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -66,13 +116,7 @@ function createWindow(): void {
 /* --------------------------------- IPC ---------------------------------- */
 
 function registerIpc(): void {
-  ipcMain.handle('data:load', async () => {
-    try {
-      return await fs.readFile(await dataFilePath(), 'utf-8');
-    } catch {
-      return null;
-    }
-  });
+  ipcMain.handle('data:load', async () => readDataWithLegacyFallback());
 
   ipcMain.handle('data:save', async (_e, json: string) => {
     const file = await dataFilePath();
@@ -94,16 +138,16 @@ function registerIpc(): void {
     if (result.canceled || result.filePaths.length === 0) return null;
     const newDir = result.filePaths[0];
     const oldFile = await dataFilePath();
+    const existingContent = await readDataWithLegacyFallback();
     const newFile = path.join(newDir, DATA_FILE_NAME);
     await writeSettings({ dataDir: newDir });
-    // 迁移已有数据文件到新目录
+    // 迁移已有数据文件到新目录（保留旧文件不动）
     try {
-      if (oldFile !== newFile) {
-        const content = await fs.readFile(oldFile, 'utf-8');
-        await fs.writeFile(newFile, content, 'utf-8');
+      if (oldFile !== newFile && existingContent !== null) {
+        await fs.writeFile(newFile, existingContent, 'utf-8');
       }
     } catch {
-      /* 旧文件不存在时忽略 */
+      /* 写入失败时忽略 */
     }
     return newFile;
   });
@@ -113,7 +157,7 @@ function registerIpc(): void {
     if (!win) return false;
     const result = await dialog.showSaveDialog(win, {
       title: '导出 JSON 备份',
-      defaultPath: suggestedName ?? `lazy-investment-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      defaultPath: suggestedName ?? `dca-compass-backup-${new Date().toISOString().slice(0, 10)}.json`,
       filters: [{ name: 'JSON 备份', extensions: ['json'] }],
     });
     if (result.canceled || !result.filePath) return false;
@@ -149,12 +193,28 @@ function registerIpc(): void {
     return { fileName: path.basename(file), data: buf };
   });
 
-  ipcMain.handle('quotes:fetchFunds', async (_e, codes: string[]) =>
-    fetchFundQuotes(Array.isArray(codes) ? codes : []),
+  ipcMain.handle('quotes:fetchFunds', async (e, codes: string[]) =>
+    fetchFundQuotes(Array.isArray(codes) ? codes : [], (ev) => {
+      if (!e.sender.isDestroyed()) e.sender.send('quotes:progress', ev);
+    }),
   );
 
-  ipcMain.handle('quotes:fetchExchange', async (_e, codes: string[]) =>
-    fetchExchangeQuotes(Array.isArray(codes) ? codes : []),
+  ipcMain.handle('quotes:fetchExchange', async (e, codes: string[]) =>
+    fetchExchangeQuotes(Array.isArray(codes) ? codes : [], (ev) => {
+      if (!e.sender.isDestroyed()) e.sender.send('quotes:progress', ev);
+    }),
+  );
+
+  ipcMain.handle('quotes:fetchFundHistory', async (e, codes: string[]) =>
+    fetchFundHistoryMetrics(Array.isArray(codes) ? codes : [], (ev) => {
+      if (!e.sender.isDestroyed()) e.sender.send('quotes:progress', ev);
+    }),
+  );
+
+  ipcMain.handle('quotes:fetchExchangeHistory', async (e, codes: string[]) =>
+    fetchExchangeHistoryMetrics(Array.isArray(codes) ? codes : [], (ev) => {
+      if (!e.sender.isDestroyed()) e.sender.send('quotes:progress', ev);
+    }),
   );
 }
 

@@ -5,6 +5,7 @@ import {
   parseLsjzJson,
   parseTencentQuotes,
   prefixExchangeCode,
+  type QuoteProgressEvent,
 } from '../../../electron/quotes';
 
 /** 构造腾讯行情行：v_xxx="51~名称~代码~最新~昨收~...~时间戳~...~涨跌~涨跌幅~..." */
@@ -230,5 +231,18 @@ describe('fetchFundQuotes 单只重试与名称补全', () => {
       m.mock.calls.every(([u]) => !String(u).includes('FundSearch')),
     ).toBe(true);
     expect(rs.every((r) => r.name === undefined)).toBe(true);
+  });
+
+  it('批量查询时按完成顺序触发 onProgress 回调', async () => {
+    mockFetch(async () => navResponse());
+    const events: QuoteProgressEvent[] = [];
+    await fetchFundQuotes(['110011', '220022', '330033'], (ev) =>
+      events.push(ev),
+    );
+    expect(events).toHaveLength(3);
+    expect(events.map((e) => e.completed)).toEqual([1, 2, 3]);
+    expect(events.every((e) => e.total === 3 && e.kind === 'fund' && e.ok)).toBe(
+      true,
+    );
   });
 });

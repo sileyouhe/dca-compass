@@ -26,7 +26,7 @@ export function Modal({
       }}
     >
       <div
-        className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ${
+        className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xl ${
           wide ? 'max-w-3xl' : 'max-w-lg'
         }`}
       >
@@ -58,15 +58,15 @@ export function Badge({
   children: ReactNode;
 }) {
   const cls = {
-    green: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
-    red: 'bg-rose-50 text-rose-700 ring-rose-200',
-    yellow: 'bg-amber-50 text-amber-700 ring-amber-200',
-    gray: 'bg-slate-100 text-slate-500 ring-slate-200',
-    blue: 'bg-sky-50 text-sky-700 ring-sky-200',
+    green: 'bg-emerald-50/80 text-emerald-700 ring-emerald-200/80',
+    red: 'bg-rose-50/80 text-rose-700 ring-rose-200/80',
+    yellow: 'bg-amber-50/80 text-amber-700 ring-amber-200/80',
+    gray: 'bg-slate-100 text-slate-600 ring-slate-200/80',
+    blue: 'bg-sky-50/80 text-sky-700 ring-sky-200/80',
   }[tone];
   return (
     <span
-      className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${cls}`}
+      className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${cls}`}
     >
       {children}
     </span>
@@ -74,10 +74,33 @@ export function Badge({
 }
 
 export function SourceTag({ source }: { source: string }) {
-  if (source === 'e_account') return <Badge tone="blue">E账户</Badge>;
-  if (source === 'manual_fund') return <Badge tone="blue">场外</Badge>;
-  if (source === 'exchange') return <Badge tone="green">场内</Badge>;
-  return <Badge tone="gray">现金</Badge>;
+  const meta =
+    source === 'e_account'
+      ? {
+          label: 'E账户',
+          cls: 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-200/80',
+        }
+      : source === 'manual_fund'
+        ? {
+            label: '场外',
+            cls: 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-200/80',
+          }
+        : source === 'exchange'
+          ? {
+              label: '场内',
+              cls: 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200/80',
+            }
+          : {
+              label: '现金',
+              cls: 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/80',
+            };
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ${meta.cls}`}
+    >
+      {meta.label}
+    </span>
+  );
 }
 
 export function Field({
@@ -102,12 +125,15 @@ export function Field({
 
 /** 输入框基础样式（不含宽度）——需要自定义宽度/弹性时请用它而非 inputCls */
 export const inputBaseCls =
-  'rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-100';
+  'rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none transition focus:border-slate-400 focus:ring-2 focus:ring-slate-200/70';
 
 export const inputCls = `w-full ${inputBaseCls}`;
 
 export const btnPrimary =
-  'inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-sm font-medium text-white shadow-sm hover:bg-sky-700 disabled:opacity-50';
+  'inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-3 text-xs font-medium text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-50';
 
 export const btnGhost =
-  'inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50';
+  'inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200/90 bg-white px-3 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50';
+
+export const btnSubtle =
+  'inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50';

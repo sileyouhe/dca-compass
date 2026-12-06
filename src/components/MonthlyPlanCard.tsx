@@ -1,65 +1,81 @@
-import { useMemo, useState } from 'react';
-import { Wallet } from 'lucide-react';
-import type { PortfolioData } from '../core/types';
-import { planRebalance } from '../core/rebalance';
-import { fmtMoney, fmtPct } from '../core/format';
-import { Badge } from './ui';
+import { Wallet, X } from 'lucide-react';
+import type { RebalancePlan } from '../core/rebalance';
+import { fmtMoney } from '../core/format';
+import { usePrivacy } from '../core/privacy';
 
-export default function MonthlyPlanCard({ data }: { data: PortfolioData }) {
-  const [input, setInput] = useState('');
-  const money = parseFloat(input.replace(/[,\s]/g, '')) || 0;
-  const plan = useMemo(() => planRebalance(data, money), [data, money]);
+export default function MonthlyPlanCard({
+  budgetInput,
+  onBudgetChange,
+  money,
+  plan,
+}: {
+  budgetInput: string;
+  onBudgetChange: (v: string) => void;
+  money: number;
+  plan: RebalancePlan;
+}) {
+  const { hidden, maskMoney } = usePrivacy();
   const buyPlans = plan.plans.filter((p) => p.suggestBuy > 0.005);
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div className="flex flex-wrap items-center gap-4">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Wallet size={16} className="text-sky-600" />
-          本月投入参考
-          <Badge tone="gray">仅供参考</Badge>
+    <section className="rounded-xl border border-slate-200/80 bg-white px-5 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+          <Wallet size={14} className="text-slate-500" />
+          本月投入试算
         </div>
-        <div className="flex items-center gap-2">
+
+        <div className="relative flex items-center">
+          <span className="pointer-events-none absolute left-2.5 text-xs font-medium text-slate-400">
+            ¥
+          </span>
           <input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
+            type={hidden ? 'password' : 'text'}
+            value={budgetInput}
+            onChange={(e) => onBudgetChange(e.target.value)}
             inputMode="decimal"
-            placeholder="输入计划投入金额（元）"
-            className="w-56 rounded-xl border border-slate-200 px-4 py-2.5 text-lg font-semibold tabular-nums outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-100"
+            placeholder="输入计划金额"
+            className="h-8 w-44 rounded-lg border border-slate-200 bg-white pl-6 pr-7 text-sm font-semibold tabular-nums text-slate-900 outline-none transition focus:border-slate-400 focus:ring-2 focus:ring-slate-200/70"
           />
-          {money > 0 && (
-            <span className="text-xs text-slate-400">
-              按“补低配优先”给出的投入建议，仅供参考，不强制执行
-            </span>
-          )}
-        </div>
-      </div>
-      {money > 0 && (
-        <div className="mt-4 space-y-2">
-          {buyPlans.length === 0 && (
-            <div className="text-sm text-slate-400">
-              当前没有低配分类，本月资金可暂存灵活取用。
-            </div>
-          )}
-          {buyPlans.map((p) => (
-            <div
-              key={p.subCategory.id}
-              className="flex items-center gap-4 rounded-xl bg-sky-50/60 px-4 py-2.5"
+          {budgetInput && (
+            <button
+              type="button"
+              onClick={() => onBudgetChange('')}
+              title="清空试算"
+              className="absolute right-1.5 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
             >
-              <span className="w-28 truncate text-sm font-medium">
-                {p.subCategory.name}
-              </span>
-              <span className="text-lg font-bold tabular-nums text-sky-700">
-                {fmtMoney(p.suggestBuy)}
-              </span>
-              <span className="ml-auto text-xs text-slate-500">
-                买入后预计占比 {fmtPct(p.postRatio)}（目标{' '}
-                {fmtPct(p.targetRatio)}）
-              </span>
-            </div>
-          ))}
+              <X size={13} />
+            </button>
+          )}
         </div>
-      )}
+
+        {money <= 0 ? (
+          <span className="text-xs text-slate-400">
+            按低配缺口实时计算各分类分配建议（仅供参考）
+          </span>
+        ) : buyPlans.length === 0 ? (
+          <span className="text-xs text-slate-500">
+            当前暂无低配分类，本月资金可暂存灵活取用
+          </span>
+        ) : (
+          <div className="flex flex-1 flex-wrap items-center gap-1.5">
+            {buyPlans.map((p) => (
+              <span
+                key={p.subCategory.id}
+                className="inline-flex items-center gap-1.5 rounded-md bg-sky-50/90 px-2.5 py-1 text-xs ring-1 ring-inset ring-sky-200/70"
+              >
+                <span className="text-slate-700">{p.subCategory.name}</span>
+                <span className="font-semibold tabular-nums text-sky-700">
+                  {maskMoney(fmtMoney(p.suggestBuy))}
+                </span>
+              </span>
+            ))}
+            <span className="ml-auto hidden text-xs text-slate-400 md:inline">
+              详见下方「本月建议」列
+            </span>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

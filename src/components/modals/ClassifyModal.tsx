@@ -4,6 +4,7 @@ import type { EAccountRow } from '../../core/eAccountParser';
 import { IGNORED_CATEGORY_ID } from '../../core/importService';
 import { suggestSubCategory } from '../../core/categoryMatcher';
 import { fmtMoney } from '../../core/format';
+import { usePrivacy } from '../../core/privacy';
 import { Badge, Modal, btnGhost, btnPrimary, inputBaseCls } from '../ui';
 
 /** 市值低于 1 元的视为零头残渣基金，可一键忽略 */
@@ -54,6 +55,7 @@ export default function ClassifyModal({
   onConfirm: (assignments: Record<string, string>) => void;
   onClose: () => void;
 }) {
+  const { maskMoney } = usePrivacy();
   // 仅初始化一次：智能预填 + 排序（用户改选时行不跳动）
   const initial = useMemo(() => {
     const pre: Record<string, string> = {};
@@ -181,7 +183,7 @@ export default function ClassifyModal({
                   <StateBadge state={state} />
                 </div>
                 <div className="mt-0.5 text-xs tabular-nums text-slate-400">
-                  {f.code} · 市值 {fmtMoney(f.value, 2)}
+                  {f.code} · 市值 {maskMoney(fmtMoney(f.value, 2))}
                 </div>
               </div>
               <select
