@@ -10,3 +10,4 @@ lazy-investment-data.json
 *.zip
 .env
 .env.*
+.workbuddy/
