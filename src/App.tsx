@@ -9,7 +9,11 @@ import {
   totalValue,
   type SubCategoryPlan,
 } from './core/rebalance';
-import { parseEAccountFile, type EAccountRow } from './core/eAccountParser';
+import {
+  parseEAccountFile,
+  ZipPasswordError,
+  type EAccountRow,
+} from './core/eAccountParser';
 import { applyEAccountImport } from './core/importService';
 import * as store from './core/storageBridge';
 import TopBar from './components/TopBar';
@@ -27,6 +31,7 @@ import DataModal from './components/modals/DataModal';
 import SnapshotsModal from './components/modals/SnapshotsModal';
 import SaveSnapshotModal from './components/modals/SaveSnapshotModal';
 import GuideModal from './components/modals/GuideModal';
+import ZipPasswordModal from './components/modals/ZipPasswordModal';
 
 type ModalKind =
   | null
@@ -36,6 +41,7 @@ type ModalKind =
   | 'snapshots'
   | 'save_snapshot'
   | 'classify'
+  | 'zip_password'
   | 'guide';
 
 interface Toast {
@@ -64,6 +70,11 @@ export default function App() {
   const [pendingImport, setPendingImport] = useState<{
     rows: EAccountRow[];
     fileName: string;
+  } | null>(null);
+  const [pendingZip, setPendingZip] = useState<{
+    fileName: string;
+    buffer: ArrayBuffer;
+    error?: string;
   } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [budgetInput, setBudgetInput] = useState('');
@@ -105,11 +116,12 @@ export default function App() {
     '，待对账增量已清零';
 
   const handleImportBuffer = useCallback(
-    async (fileName: string, buffer: ArrayBuffer) => {
+    async (fileName: string, buffer: ArrayBuffer, password?: string) => {
       if (!data) return;
       setImportLoading(true);
       try {
-        const parsed = await parseEAccountFile(buffer, fileName);
+        const parsed = await parseEAccountFile(buffer, fileName, { password });
+        setPendingZip(null);
         const unknown = parsed.rows.filter(
           (r) => !data.codeCategoryMap[r.code],
         );
@@ -119,9 +131,20 @@ export default function App() {
         } else {
           const result = applyEAccountImport(data, parsed.rows, {});
           commit(result.next);
+          setModal(null);
           showToast(importSummaryText(result));
         }
       } catch (e) {
+        if (e instanceof ZipPasswordError) {
+          setPendingZip({
+            fileName,
+            buffer,
+            error: e.reason === 'wrong' ? e.message : undefined,
+          });
+          setModal('zip_password');
+          return;
+        }
+        setPendingZip(null);
         showToast(`导入失败：${e instanceof Error ? e.message : String(e)}`, 'err');
       } finally {
         setImportLoading(false);
@@ -912,6 +935,20 @@ export default function App() {
         />
       )}
       {modal === 'guide' && <GuideModal onClose={() => setModal(null)} />}
+      {modal === 'zip_password' && pendingZip && (
+        <ZipPasswordModal
+          fileName={pendingZip.fileName}
+          error={pendingZip.error}
+          busy={importLoading}
+          onSubmit={(pwd) =>
+            void handleImportBuffer(pendingZip.fileName, pendingZip.buffer, pwd)
+          }
+          onClose={() => {
+            setModal(null);
+            setPendingZip(null);
+          }}
+        />
+      )}
       {modal === 'classify' && pendingImport && (
         <ClassifyModal
           data={data}

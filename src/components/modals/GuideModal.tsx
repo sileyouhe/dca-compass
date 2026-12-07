@@ -71,15 +71,15 @@ export default function GuideModal({ onClose }: { onClose: () => void }) {
               <li>
                 进入「资产」→「公募基金查询」，点击右上角{' '}
                 <strong className="font-medium text-slate-800">「导出」</strong>{' '}
-                获取持仓 Excel（如收到加密{' '}
+                获取持仓文件（支持直接导入{' '}
+                <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">
+                  .xlsx
+                </code>{' '}
+                或加密 / 未加密{' '}
                 <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">
                   .zip
                 </code>
-                ，先解压出{' '}
-                <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">
-                  .xlsx
-                </code>
-                ）。
+                ，加密包会自动提示输入解压密码）。
               </li>
               <li>
                 点击顶部{' '}

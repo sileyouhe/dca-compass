@@ -1,7 +1,41 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
-import JSZip from 'jszip';
-import { parseEAccountFile, parseNum } from '../eAccountParser';
+import {
+  configure,
+  TextReader,
+  Uint8ArrayReader,
+  Uint8ArrayWriter,
+  ZipWriter,
+} from '@zip.js/zip.js';
+import {
+  parseEAccountFile,
+  parseNum,
+  ZipPasswordError,
+} from '../eAccountParser';
+
+configure({ useWebWorkers: false });
+
+async function buildZipBuffer(
+  entries: Array<{ name: string; content: ArrayBuffer | string }>,
+  opts?: { password?: string; zipCrypto?: boolean },
+): Promise<ArrayBuffer> {
+  const writer = new ZipWriter(new Uint8ArrayWriter(), {
+    password: opts?.password,
+    zipCrypto: opts?.zipCrypto,
+  });
+  for (const item of entries) {
+    const reader =
+      typeof item.content === 'string'
+        ? new TextReader(item.content)
+        : new Uint8ArrayReader(new Uint8Array(item.content));
+    await writer.add(item.name, reader);
+  }
+  const bytes = await writer.close();
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+}
 
 /** 构造合成的脱敏 E 账户表格行 */
 function makeSheetRows(): unknown[][] {
@@ -105,10 +139,10 @@ describe('eAccountParser', () => {
 
   it('支持 .zip 输入：自动提取内含的 .xlsx', async () => {
     const buf = makeXlsxBuffer(makeSheetRows());
-    const zip = new JSZip();
-    zip.file('内部文件/e账户持有.xlsx', buf);
-    zip.file('说明.txt', 'dummy');
-    const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
+    const zipBuf = await buildZipBuffer([
+      { name: '内部文件/e账户持有.xlsx', content: buf },
+      { name: '说明.txt', content: 'dummy' },
+    ]);
 
     const result = await parseEAccountFile(zipBuf, 'e账户导出.zip');
     expect(result.rows).toHaveLength(2);
@@ -153,40 +187,51 @@ describe('eAccountParser', () => {
   });
 
   it('zip 中没有 xlsx 时报错', async () => {
-    const zip = new JSZip();
-    zip.file('readme.txt', 'x');
-    const buf = await zip.generateAsync({ type: 'arraybuffer' });
+    const buf = await buildZipBuffer([{ name: 'readme.txt', content: 'x' }]);
     await expect(parseEAccountFile(buf, 'x.zip')).rejects.toThrow('xlsx');
   });
 
-  it('加密 zip 给出中文友好提示（证件号后 6 位）', async () => {
-    // JSZip 无法生成加密包，直接模拟其抛出的错误
-    const spy = vi
-      .spyOn(JSZip, 'loadAsync')
-      .mockRejectedValue(new Error('Encrypted zip are not supported'));
-    try {
-      await expect(
-        parseEAccountFile(new ArrayBuffer(8), 'e账户导出.zip'),
-      ).rejects.toThrow('压缩包已加密');
-      await expect(
-        parseEAccountFile(new ArrayBuffer(8), 'e账户导出.zip'),
-      ).rejects.toThrow('证件号后 6 位');
-    } finally {
-      spy.mockRestore();
+  it('加密 zip（AES / ZipCrypto）：无密码提示需要密码，错密码报错，正确密码成功解析', async () => {
+    const xlsxBuf = makeXlsxBuffer(makeSheetRows());
+
+    for (const zipCrypto of [false, true]) {
+      const zipBuf = await buildZipBuffer(
+        [{ name: 'e账户持有.xlsx', content: xlsxBuf }],
+        { password: '123456', zipCrypto },
+      );
+
+      let caughtNoPwd: unknown;
+      try {
+        await parseEAccountFile(zipBuf, 'e账户导出.zip');
+      } catch (e) {
+        caughtNoPwd = e;
+      }
+      expect(caughtNoPwd).toBeInstanceOf(ZipPasswordError);
+      expect((caughtNoPwd as ZipPasswordError).reason).toBe('required');
+
+      let caughtWrongPwd: unknown;
+      try {
+        await parseEAccountFile(zipBuf, 'e账户导出.zip', {
+          password: 'wrong-password',
+        });
+      } catch (e) {
+        caughtWrongPwd = e;
+      }
+      expect(caughtWrongPwd).toBeInstanceOf(ZipPasswordError);
+      expect((caughtWrongPwd as ZipPasswordError).reason).toBe('wrong');
+
+      const result = await parseEAccountFile(zipBuf, 'e账户导出.zip', {
+        password: '123456',
+      });
+      expect(result.rows).toHaveLength(2);
     }
   });
 
-  it('非加密类 zip 错误保留原始信息', async () => {
-    const spy = vi
-      .spyOn(JSZip, 'loadAsync')
-      .mockRejectedValue(new Error("Can't find end of central directory"));
-    try {
-      await expect(
-        parseEAccountFile(new ArrayBuffer(8), 'broken.zip'),
-      ).rejects.toThrow('无法读取 .zip 文件');
-    } finally {
-      spy.mockRestore();
-    }
+  it('损坏的 zip 文件给出明确错误', async () => {
+    const broken = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
+    await expect(parseEAccountFile(broken, 'broken.zip')).rejects.toThrow(
+      '无法读取 .zip 文件',
+    );
   });
 
   it('parseNum 处理数字、千分位字符串与脏值', () => {

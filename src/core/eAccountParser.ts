@@ -1,9 +1,18 @@
 import * as XLSX from 'xlsx';
-import JSZip from 'jszip';
+import {
+  configure,
+  ERR_ENCRYPTED,
+  ERR_INVALID_PASSWORD,
+  Uint8ArrayReader,
+  Uint8ArrayWriter,
+  ZipReader,
+} from '@zip.js/zip.js';
+
+configure({ useWebWorkers: false });
 
 /**
  * E 账户持有信息表解析。
- * - 输入 ArrayBuffer + 文件名：.zip 先解压取内含 .xlsx，.xlsx 直接读取。
+ * - 输入 ArrayBuffer + 文件名：.zip 先解压取内含 .xlsx（支持密码解密），.xlsx 直接读取。
  * - 优先读取「持有信息」sheet，否则取第一个 sheet。
  * - 前 15 行内动态定位表头行（同时包含「基金代码」与「持有份额」）。
  * - 真实表数值为字符串（含千分位逗号），列名「资产情况\n（结算币种）」含换行，
@@ -11,6 +20,20 @@ import JSZip from 'jszip';
  * - 只保留基金代码为 6 位数字且持有份额 > 0 的行，过滤表尾汇总/免责声明。
  * - 同一基金代码跨销售机构自动合并：份额与资产累加，保留最新净值。
  */
+
+export class ZipPasswordError extends Error {
+  readonly reason: 'required' | 'wrong';
+
+  constructor(reason: 'required' | 'wrong') {
+    super(
+      reason === 'required'
+        ? '该 .zip 压缩包已加密，请输入解压密码（通常为证件号后 6 位）'
+        : '解压密码不正确，请检查后重试',
+    );
+    this.name = 'ZipPasswordError';
+    this.reason = reason;
+  }
+}
 
 export interface EAccountRow {
   code: string;
@@ -71,26 +94,46 @@ function findColIndex(headerRow: unknown[], keyword: string): number {
 async function extractXlsxBuffer(
   data: ArrayBuffer,
   fileName: string,
+  password?: string,
 ): Promise<ArrayBuffer> {
   if (/\.zip$/i.test(fileName)) {
-    let zip: JSZip;
+    const reader = new ZipReader(new Uint8ArrayReader(new Uint8Array(data)));
     try {
-      zip = await JSZip.loadAsync(data);
+      const entries = await reader.getEntries();
+      const entry = entries.find(
+        (e) => !e.directory && /\.xlsx$/i.test(e.filename),
+      );
+      if (!entry || entry.directory) {
+        throw new Error('压缩包中未找到 .xlsx 文件');
+      }
+      if (entry.encrypted && !password) {
+        throw new ZipPasswordError('required');
+      }
+      const bytes = await entry.getData(
+        new Uint8ArrayWriter(),
+        password ? { password } : undefined,
+      );
+      return bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer;
     } catch (e) {
+      if (e instanceof ZipPasswordError) throw e;
       const msg = e instanceof Error ? e.message : String(e);
-      // 基金 E 账户发到邮箱的 .zip 常带解压密码，JSZip 不支持加密包
-      if (/encrypted/i.test(msg)) {
-        throw new Error(
-          '该 .zip 压缩包已加密，请先用密码（通常为证件号后 6 位）解压后，拖入里面的 .xlsx 文件',
-        );
+      if (msg === '压缩包中未找到 .xlsx 文件') throw e;
+      if (
+        msg === ERR_INVALID_PASSWORD ||
+        /invalid password/i.test(msg)
+      ) {
+        throw new ZipPasswordError('wrong');
+      }
+      if (msg === ERR_ENCRYPTED || /encrypted/i.test(msg)) {
+        throw new ZipPasswordError(password ? 'wrong' : 'required');
       }
       throw new Error(`无法读取 .zip 文件：${msg}`);
+    } finally {
+      await reader.close().catch(() => {});
     }
-    const entry = Object.values(zip.files).find(
-      (f) => !f.dir && /\.xlsx$/i.test(f.name),
-    );
-    if (!entry) throw new Error('压缩包中未找到 .xlsx 文件');
-    return entry.async('arraybuffer');
   }
   if (/\.xlsx$/i.test(fileName)) return data;
   throw new Error(`不支持的文件类型：${fileName}（仅支持 .xlsx / .zip）`);
@@ -99,8 +142,9 @@ async function extractXlsxBuffer(
 export async function parseEAccountFile(
   data: ArrayBuffer,
   fileName: string,
+  options?: { password?: string },
 ): Promise<EAccountParseResult> {
-  const xlsxBuf = await extractXlsxBuffer(data, fileName);
+  const xlsxBuf = await extractXlsxBuffer(data, fileName, options?.password);
   const wb = XLSX.read(xlsxBuf, { type: 'array' });
   const sheetName = wb.SheetNames.includes('持有信息')
     ? '持有信息'
